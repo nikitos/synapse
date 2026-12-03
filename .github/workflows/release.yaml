@@ -1,0 +1,134 @@
+# Fork release workflow: builds the Synapse docker image and publishes it to
+# ghcr.io/nikitos/synapse.
+#
+# Tagging convention (this is the whole point of this workflow):
+#   the git tag MUST start with the Synapse version it is built from, e.g.
+#   `v1.166.0`, `v1.166.0-tach.1`, ... so that the image tag and the version
+#   Synapse reports in `/_matrix/client/versions` never diverge again
+#   (the old `v1.0.1` image silently shipped Synapse 1.142.0rc4).
+#
+# The same tag string is baked into the image via the upstream Dockerfile's
+# `SYNAPSE_VERSION_STRING` build arg (see docker/Dockerfile), so inside the
+# image:
+#   - `/_matrix/client/versions` -> "server": "<git tag>"
+#   - `/_synapse/admin/v1/server_version` -> "server_version": "<git tag>"
+#
+# Triggered by pushing a tag like `v1.166.0-tach.1` only. No manual dispatch,
+# no custom repository secrets are required: the image is pushed to
+# ghcr.io/nikitos/synapse with the default GITHUB_TOKEN, which already has
+# `packages: write` for the owner's own packages (make sure the package
+# `nikitos/synapse` exists or is allowed to be created — GHCR creates it
+# on first push by default).
+
+name: release
+
+on:
+  push:
+    tags:
+      # Synapse-based version tags only, e.g. v1.166.0 or v1.166.0-tach.1
+      - "v[0-9]*"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/nikitos/synapse
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runs_on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runs_on: ubuntu-24.04
+            suffix: linux-amd64
+          - platform: linux/arm64
+            runs_on: ubuntu-24.04-arm
+            suffix: linux-arm64
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          push: true
+          file: "docker/Dockerfile"
+          platforms: ${{ matrix.platform }}
+          # Push the image by digest only; the merge job attaches human tags.
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            # Version string Synapse reports at runtime; equals the git tag,
+            # which starts with the upstream Synapse release number.
+            SYNAPSE_VERSION_STRING=${{ github.ref_name }}
+          cache-from: type=gha,scope=${{ matrix.suffix }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.suffix }}
+
+      - name: Export digest
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "${{ runner.temp }}/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.suffix }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Attach tags
+    runs-on: ubuntu-24.04
+    needs:
+      - build
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Create manifest list and push tags
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          set -euo pipefail
+          # The primary tag is exactly the git tag (starts with the Synapse
+          # version, e.g. v1.166.0-tach.1). Additionally keep an immutable
+          # per-commit tag. No floating major/minor tags on purpose, so that
+          # tach builds never overwrite anything unexpectedly.
+          docker buildx imagetools create \
+            -t "${IMAGE}:${{ github.ref_name }}" \
+            -t "${IMAGE}:sha-$(echo "${{ github.sha }}" | cut -c1-7)" \
+            $(printf "${IMAGE}@sha256:%s " *)
+
+      - name: Inspect image
+        run: |
+          docker buildx imagetools inspect "${IMAGE}:${{ github.ref_name }}"
