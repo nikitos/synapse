@@ -70,6 +70,9 @@ jobs:
           push: true
           file: "docker/Dockerfile"
           platforms: ${{ matrix.platform }}
+          # build-push-action requires the image name for push-by-digest —
+          # without it buildx fails with "tag is needed when pushing to registry".
+          images: ${{ env.IMAGE }}
           # Push the image by digest only; the merge job attaches human tags.
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
           build-args: |
